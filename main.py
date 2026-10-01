@@ -10,19 +10,22 @@ from ultralytics import YOLO
 from scipy.optimize import linear_sum_assignment# ─── CAMINHOS E ARQUIVOS ─────────────────────────────────
 # Only "front" is required. Set optional cameras to None to disable.
 VIDEOS = {
-    "front": "/mnt/c/Users/gabriel.cicotoste/HDSeagate/Projects/BevTesla/videos/rapidsave.com__-9iv42du4doih1.mp4",
+    "front": "/mnt/c/Users/gabriel.cicotoste/HDSeagate/Projects/BevTesla/videos/dash_locate.mp4",
     "back":  None,
     "left":  None,
     "right": None,
 }
 TELEMETRY_CSV = None   # opcional: defina o caminho do CSV para ativar a telemetria
-DEPTH_MODEL   = "depth_anything_v2"   # None para desativar; "depth_anything_v2" = V2 Small (leve)
-DEPTH_MAX_M   = 100.0   # pixel mais distante (sem céu) considerado como 100 m
+DEPTH_MODEL   = "depth-anything/da3metric-large"   # None desativa; DA3 Metric (métrico, tem sky mask nativa)
+DEPTH_MAX_M   = 200.0   # pixel mais distante (sem céu) considerado como 200 m
 DEPTH_OVERLAY = True    # mostra colormap de profundidade na view frontal
 UFLD_MODEL    = "ufldv2_tusimple_res18.pth"   # UFLDv2 (Tusimple) para detecção de faixa; None desativa
 UFLD_EMA      = 0.65    # fator de suavização temporal dos polinômios de faixa (0=nenhuma, 1=máx)
-OUT_VIDEO     = "tesla_bev_fsd_clone_9iv42du4doih1.mp4"
+OUT_VIDEO     = "tesla_bev_fsd_clone_dash_locate.mp4"
 OUT_MAP       = "tesla_map.mp4"
+LIDAR_MODE    = True   # True = renderiza point cloud estilo lidar em OUT_LIDAR
+OUT_LIDAR     = "lidar_bev_dash_locate.mp4"
+OUT_LIDAR_BEV = "lidar_bev_only_dash_locate.mp4"
 
 FPS        = 30
 MAX_FRAMES = FPS * 25
@@ -100,8 +103,8 @@ CAM_HEIGHT  = 1.2     # altura da câmera em relação ao chão (m)
 #  FOV 75° (vertical) — amplo o suficiente para frente e trás
 #  ficarem dentro do canvas sem distorção excessiva.
 
-BEV_CAM_Y = -10.0                                        # fixo, atrás do ego
-FOV_BEV   = np.deg2rad(75)
+BEV_CAM_Y = -2.0
+FOV_BEV   = np.deg2rad(45)
 FOCAL_BEV = BEV_H / (2 * np.tan(FOV_BEV / 2))          # ≈ 469 px
 
 def v_norm(v): return v / (np.linalg.norm(v) + 1e-9)
@@ -125,12 +128,12 @@ def update_bev_camera(speed_mps):
     global _bev_pos, _bev_smooth_speed
     _bev_smooth_speed += 0.06 * (speed_mps - _bev_smooth_speed)   # τ ≈ 0.5 s
     t      = min(_bev_smooth_speed / 36.0, 1.0)                   # satura em 130 km/h
-    cam_z  = 14.0 + t * 8.0    # altura: 14 m → 22 m (mantém o carro em vista)
-    look_y = 26.0 + t * 10.0   # mira:   26 m → 36 m à frente do ego
+    cam_z  = 30.0 + t * 8.0   # altura: 45 m → 55 m (visão quase top-down)
+    look_y = 28.0 + t * 8.0
     _bev_pos = np.array([0.0, BEV_CAM_Y, cam_z], float)
     _rebuild_bev_basis(look_y)
 
-_rebuild_bev_basis(26.0)   # inicializa com velocidade zero
+_rebuild_bev_basis(8.0)    # inicializa com velocidade zero
 
 def project_bev(P):
     d = P - _bev_pos
@@ -171,10 +174,13 @@ class KalmanTrack:
         self.P = (np.eye(4) - K @ self.H) @ self.P
 
 class BEVByteTracker:
-    def __init__(self, max_age=15, high_thresh=0.5, low_thresh=0.1, match_thresh=8.0):
+    def __init__(self, max_age=15, high_thresh=0.5, low_thresh=0.1, match_thresh=8.0,
+                 smooth=0.5):
         self.tracks = []; self.next_id = 0
         self.max_age = max_age; self.high_thresh = high_thresh
         self.low_thresh = low_thresh; self.match_thresh = match_thresh
+        self.smooth = smooth
+        self._out = {}   # (id -> posição suavizada) para reduzir tremor
 
     def _match(self, dets, tracks, thresh):
         if not dets or not tracks: return [], list(range(len(dets))), list(range(len(tracks)))
@@ -205,8 +211,20 @@ class BEVByteTracker:
             self.tracks.append(KalmanTrack(self.next_id, d_high[d_i]["ego_x"], d_high[d_i]["ego_y"], d_high[d_i]["cls"]))
             self.next_id += 1
         self.tracks = [t for t in self.tracks if t.time_since_update <= self.max_age]
-        return [{"id": t.id, "ego_x": float(t.state[0]), "ego_y": float(t.state[1]), "cls": t.cls}
-                for t in self.tracks if t.age >= 2 or t.time_since_update == 0]
+        out = []
+        for t in self.tracks:
+            if t.age >= 2 or t.time_since_update == 0:
+                x, y = float(t.state[0]), float(t.state[1])
+                if t.id in self._out:
+                    ox, oy = self._out[t.id]
+                    x = self.smooth * x + (1 - self.smooth) * ox
+                    y = self.smooth * y + (1 - self.smooth) * oy
+                self._out[t.id] = (x, y)
+                out.append({"id": t.id, "ego_x": x, "ego_y": y, "cls": t.cls})
+        for tid in list(self._out):
+            if not any(t.id == tid for t in self.tracks):
+                del self._out[tid]
+        return out
 
 # ═══════════════════════════════════════════════════════════
 #  NMS EGO-CÊNTRICO
@@ -419,7 +437,7 @@ def draw_clean_lanes_animated(img, offset_y):
                 cv2.line(img, p1, p2, LANE_LINE, 2, cv2.LINE_AA)
         curr_y += cycle
 
-def draw_solid_3d_vehicle(img, center, dims, is_ego=False):
+def draw_solid_3d_vehicle(img, center, dims, is_ego=False, color=None):
     w, h_dim, d_val = dims
     x0, y0, z0 = center
     corners = np.array([
@@ -431,6 +449,8 @@ def draw_solid_3d_vehicle(img, center, dims, is_ego=False):
     proj = [project_bev(c) for c in corners]
     if not all(proj): return
     base_color = EGO_COLOR if is_ego else OBJ_COLOR
+    if color is not None:
+        base_color = color
     top_color  = tuple(min(255, int(c * 1.4)) for c in base_color)
     side_color = tuple(int(c * 0.9) for c in base_color)
     back_color = tuple(int(c * 0.7) for c in base_color)
@@ -441,18 +461,32 @@ def draw_solid_3d_vehicle(img, center, dims, is_ego=False):
         cv2.fillPoly(img, [np.array([proj[i] for i in face_idx], np.int32)], color)
     cv2.polylines(img, [np.array([proj[4], proj[5], proj[6], proj[7]], np.int32)], True, top_color, 1, cv2.LINE_AA)
 
-def render_tesla_ui(tracked, ego_state, offset_y, lane_polys=None):
-    bev = np.full((BEV_H, BEV_W, 3), BEV_BG, np.uint8)
-    if lane_polys:
+def render_tesla_ui(tracked, ego_state, offset_y, lane_polys=None, point_cloud=None, lidar=False):
+    # point cloud 3D real é a BASE (estrutura) — escurecida pra UI se destacar
+    if point_cloud is not None:
+        bev = point_cloud
+        if PC_BASE_DIM < 1.0 and not lidar:
+            bev = cv2.convertScaleAbs(bev, alpha=PC_BASE_DIM, beta=0)
+    else:
+        bev = np.full((BEV_H, BEV_W, 3), BEV_BG, np.uint8)
+    if lane_polys and not lidar:
         draw_detected_lanes(bev, offset_y, lane_polys)
         draw_fsd_path_gradient_real(bev, lane_polys)
-    else:
+    elif not lidar:
         draw_clean_lanes_animated(bev, offset_y)
         draw_fsd_path_gradient(bev, offset_y)
     for obj in tracked:
         if -30 < obj["ego_x"] < 30 and -REAR_DIST < obj["ego_y"] < MAX_DIST:
-            draw_solid_3d_vehicle(bev, (obj["ego_x"], obj["ego_y"], 0), DIMS.get(obj["cls"], DIMS["car"]))
-    draw_solid_3d_vehicle(bev, (0, 0, 0), DIMS["car"], is_ego=True)
+            dims = DIMS.get(obj["cls"], DIMS["car"])
+            # o depth mede a FACE DIANTEIRA do veículo; o box é centrado,
+            # então recua o centro em comprimento/2 pra face bater na medida
+            cy = obj["ego_y"] - dims[2] / 2
+            if lidar:
+                draw_solid_3d_vehicle(bev, (obj["ego_x"], cy, 0), dims, color=(255, 210, 80))
+            else:
+                draw_solid_3d_vehicle(bev, (obj["ego_x"], cy, 0), dims)
+    if not lidar:
+        draw_solid_3d_vehicle(bev, (0, 0, 0), DIMS["car"], is_ego=True)
 
     speed_kph = int(ego_state.get('speed_mps', 0) * 3.6)
     accel_x   = ego_state.get('accel_x', 0)
@@ -536,24 +570,27 @@ def load_telemetry(csv_path):
     return data
 
 # ═══════════════════════════════════════════════════════════
-#  DEPTH ESTIMATION (Depth Anything V2 Small)
+#  DEPTH ESTIMATION (Depth Anything 3 Metric — com sky mask)
 # ═══════════════════════════════════════════════════════════
+#
+#  DA3 Metric (DA3METRIC-LARGE, 0.35B) entrega profundidade MÉTRICA e uma
+#  máscara de CÉU nativa (prediction.sky) — ideal pro pseudo-lidar. Fórmula
+#  oficial: metros = focal * depth / 300. Não precisa de calibração.
 
 _depth_model = None
-_depth_processor = None
+_last_sky = None    # máscara de céu nativa do DA3 (pred.sky)
 
 def _load_depth_model():
-    """Carrega Depth Anything V2 Small via transformers (GPU se disponível)."""
-    global _depth_model, _depth_processor
+    """Carrega Depth Anything 3 Metric (GPU se disponível)."""
+    global _depth_model
     try:
         import torch
-        from transformers import AutoImageProcessor, AutoModelForDepthEstimation
-        _depth_processor = AutoImageProcessor.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
-        _depth_model = AutoModelForDepthEstimation.from_pretrained("depth-anything/Depth-Anything-V2-Small-hf")
+        from depth_anything_3.api import DepthAnything3
+        _depth_model = DepthAnything3.from_pretrained(DEPTH_MODEL)
         if torch.cuda.is_available():
             _depth_model.to("cuda")
         _depth_model.eval()
-        print("  Depth: Depth Anything V2 Small ativo.")
+        print("  Depth: Depth Anything 3 Metric ativo (sky mask nativa).")
         return True
     except Exception as e:
         print(f"  Aviso: depth desativado ({e})")
@@ -561,30 +598,280 @@ def _load_depth_model():
         return False
 
 def compute_depth_map(frame):
-    """Mapa de profundidade em metros, calibrado pela geometria do chão.
+    """Mapa de profundidade MÉTRICA (metros) via DA3 Metric.
 
-    O depth relativo é convertido para metros ajustando uma escala única:
-    para pixels do chão abaixo do horizonte, a distância geométrica é
-    conhecida (flat-ground: dist = CAM_HEIGHT * FOCAL_DEPTH / (py - horizon)),
-    então escala = mediana(dist_geo * pred) nessa faixa. Isso ancora o
-    relativo na geometria da câmera, sem depender do horizonte (que era
-    o bug: tudo ficava esticado/afastado)."""
-    import torch
+    Saída canônica → metros: depth_m = FOCAL_DEPTH * canonical / 300.
+    Redimensiona de ~504px (processamento DA3) para (CAM_H, CAM_W).
+    Também guarda a máscara de CÉU nativa do DA3 em _last_sky."""
+    global _last_sky
     import numpy as np
     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    inputs = _depth_processor(images=rgb, return_tensors="pt")
-    device = next(_depth_model.parameters()).device
-    with torch.no_grad():
-        pred = _depth_model(**inputs.to(device)).predicted_depth
-    pred = torch.nn.functional.interpolate(
-        pred.unsqueeze(1), size=(CAM_H, CAM_W),
-        mode="bicubic", align_corners=False).squeeze().cpu().numpy()
-    horizon_row = CAM_H // 2
-    rows = np.arange(horizon_row + 5, CAM_H)
-    dist_geo = CAM_HEIGHT * FOCAL_DEPTH / (rows - horizon_row)
-    ratios = dist_geo[:, None] * np.maximum(pred[rows, :], 1e-3)
-    scale = float(np.median(ratios))
-    return np.clip(scale / np.maximum(pred, 1e-3), 0.0, DEPTH_MAX_M * 1.5)
+    pred = _depth_model.inference([rgb])
+    depth = pred.depth[0]                                    # (H, W) canônico
+    depth = cv2.resize(np.asarray(depth, np.float32), (CAM_W, CAM_H),
+                       interpolation=cv2.INTER_LINEAR)
+    depth = FOCAL_DEPTH * depth / 300.0                      # metros
+    if pred.sky is not None:
+        _last_sky = cv2.resize(np.asarray(pred.sky[0], np.float32), (CAM_W, CAM_H),
+                               interpolation=cv2.INTER_NEAREST).astype(bool)
+    else:
+        _last_sky = None
+    return np.clip(depth, 0.0, DEPTH_MAX_M * 1.5)
+
+# ═══════════════════════════════════════════════════════════
+#  POINT CLOUD 3D (um ponto por pixel, projetado no BEV)
+# ═══════════════════════════════════════════════════════════
+#
+#  Cada pixel do frame frontal com depth válido vira um ponto 3D no
+#  espaço ego (unproject pinhole com FOCAL_DEPTH + altura da câmera),
+#  colorido com o pixel RGB original do frame e projetado no canvas
+#  BEV pela MESMA câmera dinâmica (project_bev). Substitui os boxes
+#  "falsos" por uma nuvem de pontos real da cena.
+
+PC_MIN_DIST = 0.5     # ignora pontos mais perto que isso (m)
+PC_STRIDE   = 1       # amostragem: 1 = usa todos os pixels, 2 = metade
+PC_BASE_DIM = 0.55    # escurece a point cloud base p/ UI se destacar (1 = original)
+PC_MAX_DIST = 200.0   # alcance frontal da nuvem de pontos (m) — DA3 não tem teto de 80m
+PC_DENSITY  = 0       # filtro de densidade desligado (0 = sem filtro)
+PC_CONTOUR_COLOR = (255, 255, 255)   # cor do contorno das bordas externas (BGR)
+DRIVABLE_TOL_MIN = 0.7    # ratio depth/d_ground mínimo p/ considerar chão (perto fica ~0.77)
+DRIVABLE_TOL_MAX = 1.6    # ratio máximo p/ considerar chão
+DRIVABLE_EMA     = 0.3    # suavização temporal do fit do plano do chão (0=nenhuma, 1=máx)
+DRIVABLE_MAX_DEPTH = 80.0 # limite do depth V2 Metric (~80m); além disso satura
+SAFE_ZONE_M = 8.0    # zona segura: até X m da frente do carro, ground sem objeto = lane
+
+def _project_bev_batch(P):
+    """Projeta N pontos 3D ego → (px, py, z, ok) no BEV, vetorizado."""
+    d = P - _bev_pos
+    z = d @ _bev_fwd
+    x = d @ _bev_right
+    y = d @ _bev_up
+    ok = z > 0.05
+    zs = np.maximum(z, 1e-6)
+    px = (BEV_W / 2 + x / zs * FOCAL_BEV).astype(np.int32)
+    py = (BEV_H / 2 - y / zs * FOCAL_BEV).astype(np.int32)
+    return px, py, z, ok
+
+_drivable_smooth = None   # (slope, intercept, horizon) suavizados por EMA
+
+def _drivable_mask(depth_m):
+    """Máscara de área dirigível por similaridade com o plano do chão.
+
+    Auto-calibra o modelo flat-ground a partir do PRÓPRIO depth métrico
+    (robusto a câmera/focal): nas linhas centrais inferiores (chão NÃO
+    saturado, depth < 60m), a relação 1/depth vs py é linear, então um fit
+    dá horizonte e K = CAM_HEIGHT*FOCAL sem precisar dos valores calibrados.
+    O horizonte geométrico também é estimado (linha onde o depth médio
+    satura ~80m) pra não cortar o chão do meio da tela. Pixels cujo depth
+    bate com o plano estimado (±tolerância) são chão livre; pixels mais
+    perto são obstáculos elevados. Suavizado por EMA (DRIVABLE_EMA)."""
+    import numpy as np
+    global _drivable_smooth
+    H, W = depth_m.shape
+    y, x = np.mgrid[0:H, 0:W]
+    # fit só no chão próximo NÃO saturado (linearidade de 1/depth vale)
+    cal = (y > H * 0.60) & (y < H * 0.98) & (x > W * 0.25) & (x < W * 0.75)
+    d_cal = depth_m[cal]
+    y_cal = y[cal]
+    okc = (d_cal > 1.0) & (d_cal < 55.0) & np.isfinite(d_cal)
+    if okc.sum() < 50:
+        return np.zeros((H, W), bool), np.ones((H, W), np.float32)
+    slope, intercept = np.polyfit(y_cal[okc], 1.0 / d_cal[okc], 1)
+    if abs(slope) < 1e-6:
+        return np.zeros((H, W), bool), np.ones((H, W), np.float32)
+    # horizonte geométrico: linha onde o depth mediano das colunas centrais
+    # atinge o PICO (chão mais distante; acima disso é céu/obstáculos que
+    # o V2 Metric mantém ~80m). Colunas centrais evitam céu/lateral.
+    row_med = np.median(depth_m[:, W//4:3*W//4], axis=1)
+    lo, hi = int(H * 0.35), int(H * 0.95)
+    horizon = float(lo + int(np.argmax(row_med[lo:hi]))) if hi > lo else float(H * 0.5)
+    if _drivable_smooth is None:
+        _drivable_smooth = (slope, intercept, horizon)
+    else:
+        s0, i0, h0 = _drivable_smooth
+        e = DRIVABLE_EMA
+        _drivable_smooth = (e * slope + (1 - e) * s0,
+                            e * intercept + (1 - e) * i0,
+                            e * horizon + (1 - e) * h0)
+    slope, intercept, horizon = _drivable_smooth
+    # d_ground satura no alcance do modelo (V2 Metric ~80m): o fit de 1/depth
+    # extrapola pra centenas de metros perto do horizonte, mas o depth real
+    # satura ~73-80m — sem o cap o ratio vira ~0.07 e o chão longe some.
+    d_ground = 1.0 / np.maximum(slope * y + intercept, 1e-3)
+    d_ground = np.minimum(d_ground, DRIVABLE_MAX_DEPTH)
+    ratio = depth_m / d_ground
+    # sem cutoff rígido de horizonte: o ratio+cap já isola o chão real
+    # (depth bate com o plano até ~70m; acima vira céu/obstáculo)
+    mask = ((ratio > DRIVABLE_TOL_MIN) & (ratio < DRIVABLE_TOL_MAX)
+            & (y > horizon - 30) & (depth_m < DRIVABLE_MAX_DEPTH))
+    return mask, ratio
+
+def render_point_cloud_bev(img, depth_m, frame):
+    """Desenha a cena no BEV (estilo bevcam / occupancy).
+
+    Cada pixel vira um ponto no CHÃO (z=0) na posição real (x, y) via
+    pinhole com FOCAL_DEPTH. Achatar em z=0 alinha tudo de cima (occupancy
+    do Tesla) — projetar com altura deforma com a câmera inclinada.
+    Chão livre (drivable) é pintado de cinza claro; obstáculos (cars,
+    guias) em vermelho translúcido, na posição real."""
+    import numpy as np
+    H, W = depth_m.shape
+    yy, xx = np.mgrid[0:H, 0:W]
+    d = depth_m.astype(np.float32)
+    ey_full = d + CAM_OFFSETS["front"][1]
+    valid = (d > PC_MIN_DIST) & (ey_full > CAR_FRONT_TIP) & (ey_full < PC_MAX_DIST) & np.isfinite(d) & (yy > 2)
+    drivable, ratio = _drivable_mask(d)
+    if PC_STRIDE > 1:
+        yy = yy[::PC_STRIDE, ::PC_STRIDE]; xx = xx[::PC_STRIDE, ::PC_STRIDE]
+        d  = d[::PC_STRIDE, ::PC_STRIDE]
+        valid = valid[::PC_STRIDE, ::PC_STRIDE]
+        drivable = drivable[::PC_STRIDE, ::PC_STRIDE]
+    u = (xx - CAM_W / 2) / FOCAL_DEPTH
+    ex = u * d                                    # lateral (m)
+    ey = d + CAM_OFFSETS["front"][1]              # frente (m) + offset câmera
+    P = np.stack([ex, ey, np.zeros_like(ex)], axis=-1)   # achata no chão (z=0)
+    valid &= (ex > -30) & (ex < 30)
+    # cores: chão livre = cinza claro; obstáculo = pixel do frame levemente escurecido
+    colors = np.full((H, W, 3), 230, np.uint8)
+    obj_mask = valid & (~drivable)
+    for c in range(3):
+        col = np.empty((H, W), np.uint8)
+        col[obj_mask] = (frame[..., c].astype(np.int32) * 0.7).clip(0, 255).astype(np.uint8)[obj_mask]
+        col[drivable] = 230
+        colors[..., c] = col
+    px, py, z, ok = _project_bev_batch(P.reshape(-1, 3))
+    ok &= (px >= 0) & (px < BEV_W) & (py >= 0) & (py < BEV_H) & valid.reshape(-1)
+    idx = np.where(ok)[0]
+    idx = idx[np.argsort(-z[ok])]                 # perto por último (oclusão correta)
+    img[py[idx], px[idx]] = colors.reshape(-1, 3)[idx]
+    return img
+
+def _sky_mask(depth_m):
+    """Máscara de céu. Usa a máscara NATIVA do DA3 (pred.sky) se disponível;
+    senão, heurística: pixels com baixíssima variação local de depth na
+    região superior (céu uniforme, carros/prédios têm bordas)."""
+    import numpy as np
+    if _last_sky is not None:
+        return _last_sky
+    from scipy.ndimage import uniform_filter
+    H, W = depth_m.shape
+    d = depth_m.astype(np.float32)
+    mu = uniform_filter(d, size=11)
+    var = uniform_filter(d * d, size=11) - mu * mu
+    flat = var < 1.5
+    rows = np.arange(H, dtype=np.float32)[:, None]
+    top_frac = rows < H * 0.50
+    return flat & top_frac
+
+def render_lidar_bev(img, depth_m, frame):
+    """PSEUDO-LIDAR BEV: point cloud em RGB real (cor de cada pixel do
+    frame), achatada no chão (z=0) na posição real via pinhole métrico.
+    Sem lane, sem path, sem ground colorido — só a cena 3D real + as
+    detecções 3D desenhadas por cima (render_tesla_ui). Céu é ignorado."""
+    import numpy as np
+    H, W = depth_m.shape
+    yy, xx = np.mgrid[0:H, 0:W]
+    d = depth_m.astype(np.float32)
+    ey = d + CAM_OFFSETS["front"][1]              # frente (m) + offset câmera
+    sky = _sky_mask(d)
+    valid = (d > PC_MIN_DIST) & (ey > CAR_FRONT_TIP) & (ey < PC_MAX_DIST) & np.isfinite(d) & (yy > 2) & ~sky
+    if PC_STRIDE > 1:
+        yy = yy[::PC_STRIDE, ::PC_STRIDE]; xx = xx[::PC_STRIDE, ::PC_STRIDE]
+        d  = d[::PC_STRIDE, ::PC_STRIDE]
+        valid = valid[::PC_STRIDE, ::PC_STRIDE]
+    u = (xx - CAM_W / 2) / FOCAL_DEPTH
+    ex = u * d
+    ey = d + CAM_OFFSETS["front"][1]
+    P = np.stack([ex, ey, np.zeros_like(ex)], axis=-1)   # achata no chão (z=0)
+    valid &= (ex > -30) & (ex < 30)
+    colors = frame[yy, xx]                        # cor RGB real de cada pixel
+    px, py, z, ok = _project_bev_batch(P.reshape(-1, 3))
+    ok &= (px >= 0) & (px < BEV_W) & (py >= 0) & (py < BEV_H) & valid.reshape(-1)
+    idx = np.where(ok)[0]
+    # filtro de densidade desligado (PC_DENSITY=0 mantém todos os pontos)
+    idx = idx[np.argsort(-z[ok][:len(idx)])]      # perto por último (oclusão correta)
+    img[py[idx], px[idx]] = colors.reshape(-1, 3)[idx]
+    return img
+
+def _draw_outer_contour(img):
+    """Desenha as BORDAS EXTERNAS da point cloud como linhas retas
+    (contorno wireframe da fronteira do espaço de pontos)."""
+    import numpy as np
+    filled = img.sum(axis=2) > 0
+    if not filled.any():
+        return
+    edge = cv2.Canny(filled.astype(np.uint8) * 255, 50, 150)
+    contours, _ = cv2.findContours(edge, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in contours:
+        if len(c) < 5:
+            continue
+        # simplifica em segmentos retos: borda poligonal externa
+        poly = cv2.approxPolyDP(c, 2.0, True)
+        if len(poly) < 2:
+            continue
+        cv2.polylines(img, [poly], True, PC_CONTOUR_COLOR, 1, cv2.LINE_AA)
+
+def _project_cam_view(P):
+    """Projeta N pontos 3D ego → (px, py) na view da câmera frontal
+    (origem da câmera, pinhole com FOCAL_DEPTH + altura CAM_HEIGHT)."""
+    import numpy as np
+    ex, ey, ez = P[..., 0], P[..., 1], P[..., 2]
+    z = ey - CAM_OFFSETS["front"][1]             # frente em relação à câmera
+    ok = z > 0.3
+    zs = np.maximum(z, 1e-3)
+    px = (CAM_W / 2 + ex / zs * FOCAL_DEPTH).astype(np.int32)
+    py = (CAM_H / 2 + (CAM_HEIGHT - ez) / zs * FOCAL_DEPTH).astype(np.int32)
+    return px, py, z, ok
+
+def render_point_cloud_camview(img, depth_m, frame):
+    """Point cloud 3D na VIEW FRONTAL da câmera (posição de origem).
+
+    Cada pixel do depth vira um ponto 3D com altura REAL (não achatado),
+    reprojetado no frame da câmera via pinhole. Cor = pixel RGB original.
+    Resulta num pseudo-lidar visto de frente, na mesma posição da câmera."""
+    import numpy as np
+    H, W = depth_m.shape
+    yy, xx = np.mgrid[0:H, 0:W]
+    d = depth_m.astype(np.float32)
+    valid = (d > PC_MIN_DIST) & (d < PC_MAX_DIST) & np.isfinite(d) & (yy > 2)
+    if PC_STRIDE > 1:
+        yy = yy[::PC_STRIDE, ::PC_STRIDE]; xx = xx[::PC_STRIDE, ::PC_STRIDE]
+        d  = d[::PC_STRIDE, ::PC_STRIDE]
+        valid = valid[::PC_STRIDE, ::PC_STRIDE]
+    u = (xx - CAM_W / 2) / FOCAL_DEPTH
+    v = (yy - CAM_H / 2) / FOCAL_DEPTH
+    ex = u * d                                    # lateral (m)
+    ey = d + CAM_OFFSETS["front"][1]              # frente (m)
+    ez = CAM_HEIGHT - v * d                       # altura (m), chão = 0
+    P = np.stack([ex, ey, ez], axis=-1)           # 3D com altura
+    colors = frame[yy, xx]
+    px, py, z, ok = _project_cam_view(P.reshape(-1, 3))
+    ok &= (px >= 0) & (px < CAM_W) & (py >= 0) & (py < CAM_H) & valid.reshape(-1)
+    idx = np.where(ok)[0]
+    idx = idx[np.argsort(-z[ok])]                 # perto por último (oclusão)
+    img[py[idx], px[idx]] = colors.reshape(-1, 3)[idx]
+    return img
+
+def draw_vehicle_camview(img, center, dims, color=(255, 210, 80)):
+    """Box 3D do veículo na view da câmera frontal (mesma projeção da
+    point cloud), com a face dianteira na posição medida."""
+    import numpy as np
+    w, h_dim, d_val = dims
+    x0, y0, z0 = center
+    corners = np.array([
+        [x0 - w/2, y0 - d_val/2, z0], [x0 + w/2, y0 - d_val/2, z0],
+        [x0 + w/2, y0 + d_val/2, z0], [x0 - w/2, y0 + d_val/2, z0],
+        [x0 - w/2, y0 - d_val/2, z0 + h_dim], [x0 + w/2, y0 - d_val/2, z0 + h_dim],
+        [x0 + w/2, y0 + d_val/2, z0 + h_dim], [x0 - w/2, y0 + d_val/2, z0 + h_dim],
+    ])
+    px, py, z, ok = _project_cam_view(corners)
+    if not all(ok): return
+    top = tuple(min(255, int(c * 1.3)) for c in color)
+    side = tuple(int(c * 0.85) for c in color)
+    for face_idx, fc in [([1,2,6,5], side), ([0,3,7,4], side),
+                         ([2,3,7,6], color), ([4,5,6,7], top)]:
+        cv2.fillPoly(img, [np.array([[px[i], py[i]] for i in face_idx], np.int32)], fc)
+    cv2.polylines(img, [np.array([[px[i], py[i]] for i in [4,5,6,7]], np.int32)], True, top, 1, cv2.LINE_AA)
 
 # ═══════════════════════════════════════════════════════════
 #  LANE DETECTION (UFLDv2 — Tusimple ResNet18)
@@ -891,7 +1178,9 @@ def main():
         depth_active = _load_depth_model()
 
     ufld_active = False
-    if UFLD_MODEL:
+    # No modo lidar o ground vem do depth métrico (_drivable_mask),
+    # não do UFLD (que é pouco confiável) — não carrega nem roda.
+    if UFLD_MODEL and not LIDAR_MODE:
         ufld_active = _load_ufld_model()
 
     telemetry_data = []
@@ -924,6 +1213,15 @@ def main():
 
     out = cv2.VideoWriter(OUT_VIDEO, cv2.VideoWriter_fourcc(*"mp4v"),
                           FPS, (out_w, out_h))
+    out_lidar = None
+    out_lidar_bev = None
+    if LIDAR_MODE:
+        # lado a lado: câmera frontal (esquerda) + BEV lidar (direita)
+        out_lidar = cv2.VideoWriter(OUT_LIDAR, cv2.VideoWriter_fourcc(*"mp4v"),
+                                    FPS, (CAM_W + BEV_W, max(CAM_H, BEV_H)))
+        # só o BEV lidar
+        out_lidar_bev = cv2.VideoWriter(OUT_LIDAR_BEV, cv2.VideoWriter_fourcc(*"mp4v"),
+                                        FPS, (BEV_W, BEV_H))
     print("Gerando UI FSD Clone Dinâmica com Telemetria e Movimento...")
 
     global_offset_y  = 0.0
@@ -983,9 +1281,15 @@ def main():
                         continue
                 dist = (H_REAL[cls] * FOCAL_DEPTH) / max(y2 - y1, 1)
                 if depth_map is not None and cam == "front":
-                    d = float(depth_map[min(y2, CAM_H - 1), int(min((x1 + x2) / 2, CAM_W - 1))])
-                    if d > 0:
-                        dist = d
+                    # distância = mediana dos pixels DENTRO do bbox (corpo do
+                    # carro), limitada ao percentil 40 (face dianteira) pra
+                    # não pegar estrada à frente nem outro carro atrás.
+                    reg = depth_map[y1:y2, x1:x2].astype(np.float32)
+                    ok = (reg > 0.5) & (reg < 150.0)
+                    if ok.sum() > 8:
+                        d = float(np.percentile(reg[ok], 40))
+                        if d > 0:
+                            dist = d
                 # Mesma focal da lane (FOCAL_DEPTH): alinha o lateral do
                 # objeto com a geometria flat-ground usada nas faixas.
                 lat  = (((x1+x2)/2 - CAM_W/2) * dist) / FOCAL_DEPTH
@@ -998,7 +1302,7 @@ def main():
             cam_views[cam] = view
             if ufld_active and cam == "front" and lanes_px:
                 cam_views[cam] = draw_lanes_overlay_rgb(cam_views[cam], lanes_px)
-            if DEPTH_OVERLAY and depth_map is not None and cam == "front":
+            if DEPTH_OVERLAY and not LIDAR_MODE and depth_map is not None and cam == "front":
                 depth_norm = cv2.normalize(depth_map, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
                 cam_views[cam] = cv2.addWeighted(
                     cam_views[cam], 0.7,
@@ -1031,7 +1335,22 @@ def main():
                 del veh_gps_trails[old_id]
 
         # ── BEV original ─────────────────────────────────
-        bev = render_tesla_ui(tracked, ego_state, global_offset_y, lane_polys)
+        pc_bev = None
+        if depth_map is not None:
+            if LIDAR_MODE:
+                pc_bev = np.zeros((BEV_H, BEV_W, 3), np.uint8)
+                render_lidar_bev(pc_bev, depth_map, frames["front"])
+            else:
+                pc_bev = np.full((BEV_H, BEV_W, 3), BEV_BG, np.uint8)
+                render_point_cloud_bev(pc_bev, depth_map, frames["front"])
+        bev = render_tesla_ui(tracked, ego_state, global_offset_y, lane_polys, pc_bev, lidar=LIDAR_MODE)
+        if out_lidar is not None:
+            # lado a lado: frame frontal RGB (mapa de pontos em RGB real,
+            # sem colormap de depth) + BEV lidar
+            cam_l = cv2.resize(cam_views.get("front", np.zeros((CAM_H, CAM_W, 3), np.uint8)),
+                               (CAM_W, BEV_H), interpolation=cv2.INTER_LINEAR)
+            out_lidar.write(np.hstack([cam_l, bev]))
+            out_lidar_bev.write(bev)
 
         # ── Grid dinâmico ────────────────────────────────
         grid_rows = []
@@ -1064,9 +1383,13 @@ def main():
 
     for cap in caps.values(): cap.release()
     out.release()
+    if out_lidar: out_lidar.release()
+    if out_lidar_bev: out_lidar_bev.release()
     if out_map: out_map.release()
     print("Sucesso!")
     print("  BEV:", OUT_VIDEO)
+    if out_lidar: print("  LIDAR (lado a lado):", OUT_LIDAR)
+    if out_lidar_bev: print("  LIDAR (só BEV):", OUT_LIDAR_BEV)
     if has_map: print("  Mapa:", OUT_MAP)
 
 if __name__ == "__main__":
