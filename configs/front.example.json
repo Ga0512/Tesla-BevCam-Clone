@@ -1,0 +1,19 @@
+{
+  "cameras": [
+    {
+      "name": "front_center",
+      "source": "../videos/front.mp4",
+      "intrinsics": {
+        "fx_px": 900.0,
+        "fy_px": 900.0,
+        "cx_px": 640.0,
+        "cy_px": 360.0,
+        "width_px": 1280,
+        "height_px": 720
+      },
+      "rotation_world_from_camera_xyzw": [-0.70710678, 0.0, 0.0, 0.70710678],
+      "translation_world_from_camera_m": [0.0, 0.0, 1.6],
+      "hood_fraction": 0.86
+    }
+  ]
+}
